@@ -1,0 +1,148 @@
+name: Build Apex Security APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: GitHub Release tag containing the source ZIP asset
+        required: true
+        type: string
+      source_asset:
+        description: Source ZIP asset name in that release
+        required: true
+        default: ApexSecurity-Source.zip
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apex-security-build-${{ github.workflow }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_ASSET: ${{ inputs.source_asset }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$RELEASE_TAG" ]] || { echo "::error::release_tag is required"; exit 1; }
+          [[ -n "$SOURCE_ASSET" ]] || { echo "::error::source_asset is required"; exit 1; }
+          [[ "$SOURCE_ASSET" != */* ]] || { echo "::error::source_asset must be a release asset filename, not a path"; exit 1; }
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null || {
+            echo "::error::Release '$RELEASE_TAG' was not found in $GITHUB_REPOSITORY or is not readable by GITHUB_TOKEN"
+            exit 1
+          }
+
+      - name: Download source ZIP from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOWNLOAD_DIR="$RUNNER_TEMP/apex-source-download"
+          mkdir -p "$DOWNLOAD_DIR"
+          if ! gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$SOURCE_ASSET" \
+            --dir "$DOWNLOAD_DIR" \
+            --clobber; then
+            echo "::error::Asset '$SOURCE_ASSET' was not found in Release '$RELEASE_TAG'"
+            exit 1
+          fi
+          test -s "$DOWNLOAD_DIR/$SOURCE_ASSET" || {
+            echo "::error::Downloaded source asset is missing or empty"
+            exit 1
+          }
+          echo "SOURCE_ZIP=$DOWNLOAD_DIR/$SOURCE_ASSET" >> "$GITHUB_ENV"
+
+      - name: Extract and locate Gradle project
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRACT_DIR="$RUNNER_TEMP/apex-security-source"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$SOURCE_ZIP" -d "$EXTRACT_DIR"
+          mapfile -t ROOTS < <(find "$EXTRACT_DIR" -type f -name settings.gradle.kts -not -path '*/.gradle/*' -printf '%h\n' | sort -u)
+          if [[ "${#ROOTS[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one Gradle root with settings.gradle.kts; found ${#ROOTS[@]}"
+            printf '%s\n' "${ROOTS[@]}"
+            exit 1
+          fi
+          PROJECT_ROOT="${ROOTS[0]}"
+          [[ -f "$PROJECT_ROOT/gradlew" ]] || { echo "::error::Gradle launcher gradlew is missing"; exit 1; }
+          [[ -f "$PROJECT_ROOT/app/build.gradle.kts" ]] || { echo "::error::Android app module app/build.gradle.kts is missing"; exit 1; }
+          chmod +x "$PROJECT_ROOT/gradlew"
+          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Run clean, unit tests and assembleDebug
+        working-directory: ${{ steps.source.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace clean test assembleDebug
+
+      - name: Verify APK and print SHA-256
+        id: apk
+        working-directory: ${{ steps.source.outputs.project_root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          [[ -s "$APK" ]] || { echo "::error::assembleDebug completed but the expected APK is missing or empty: $APK"; exit 1; }
+          SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "APK SHA-256: $SHA256"
+          echo "APK size: $(stat -c '%s bytes' "$APK")"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApexSecurity-debug-${{ inputs.release_tag }}
+          path: ${{ steps.source.outputs.project_root }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Apex Security build"
+            echo "- Source release: \`$RELEASE_TAG\`"
+            echo "- Source asset: \`$SOURCE_ASSET\`"
+            if [[ -n "${{ steps.apk.outputs.sha256 }}" ]]; then
+              echo "- APK SHA-256: \`${{ steps.apk.outputs.sha256 }}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
